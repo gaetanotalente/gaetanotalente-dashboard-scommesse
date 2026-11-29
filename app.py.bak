@@ -1,0 +1,1101 @@
+"""Registro Schedine - registro personale di schedine con verifica automatica dei risultati (ESPN).
+
+L'app NON genera pronostici, quote o "value bet": le quote le inserisci tu, i risultati
+reali arrivano dallo scoreboard pubblico di ESPN.
+
+Avvio:  streamlit run app.py
+Requisiti: vedi requirements.txt (streamlit >= 1.35)
+"""
+
+import json
+import os
+import re
+import shutil
+import tempfile
+import threading
+import time
+import unicodedata
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import requests
+import streamlit as st
+
+# --------------------------------------------------------------------------- #
+# Costanti
+# --------------------------------------------------------------------------- #
+TZ = ZoneInfo("Europe/Rome")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+ARCHIVIO_FILE = os.path.join(BASE_DIR, "archivio_scommesse.json")
+FINANZA_FILE = os.path.join(BASE_DIR, "dati_finanza.json")
+
+ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+USER_AGENT = {"User-Agent": "Mozilla/5.0"}
+TTL_LIVE = 120          # secondi di cache per le date recenti
+TTL_STORICO = 3600      # secondi di cache per le date passate (risultati ormai definitivi)
+MAX_THREAD = 8
+
+LEGHE = [
+    ("uefa.nations", "UEFA Nations League"),
+    ("fifa.worldq.uefa", "Qualificazioni Mondiali UEFA"),
+    ("fifa.worldq.conmebol", "Qualificazioni Mondiali CONMEBOL"),
+    ("uefa.champions", "UEFA Champions League"),
+    ("uefa.europa", "UEFA Europa League"),
+    ("uefa.europa.conf", "UEFA Conference League"),
+    ("ita.1", "Serie A"),
+    ("ita.2", "Serie B"),
+    ("eng.1", "Premier League"),
+    ("esp.1", "LaLiga"),
+    ("ger.1", "Bundesliga"),
+    ("fra.1", "Ligue 1"),
+    ("fifa.friendly", "Amichevoli Internazionali"),
+]
+
+MERCATI = [
+    "1", "X", "2", "1X", "X2", "12",
+    "Over 1.5", "Over 2.5", "Over 3.5",
+    "Under 1.5", "Under 2.5", "Under 3.5",
+    "Goal", "NoGoal",
+    "1 + Over 1.5", "2 + Over 1.5", "1X + Over 1.5", "X2 + Over 1.5",
+    "1X + Under 3.5", "X2 + Under 3.5", "Goal + Over 2.5",
+]
+
+STATI = ("attesa", "vinto", "perso")
+ICONE_STATO = {"attesa": "⏳", "vinto": "✅", "perso": "❌"}
+
+
+# --------------------------------------------------------------------------- #
+# Utilità pure (testabili senza Streamlit)
+# --------------------------------------------------------------------------- #
+def norm_nome(testo):
+    """Normalizza il nome di una squadra: minuscole, senza accenti né punteggiatura."""
+    t = unicodedata.normalize("NFKD", str(testo or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]", "", t.lower())
+
+
+def parse_data(testo):
+    try:
+        return datetime.strptime(str(testo).strip(), "%d/%m/%Y").date()
+    except (ValueError, TypeError):
+        return None
+
+
+def chiave_ordine(gamba):
+    """Chiave di ordinamento cronologico per una gamba (data, ora)."""
+    return (parse_data(gamba.get("Data")) or date.min, str(gamba.get("Ora", "")))
+
+
+def parse_data_ora(testo):
+    try:
+        return datetime.strptime(str(testo).strip(), "%d/%m/%Y %H:%M")
+    except (ValueError, TypeError):
+        return datetime.min
+
+
+def parse_iso(testo):
+    """Converte la data ISO di ESPN (anche senza secondi) in datetime con fuso di Roma."""
+    if not testo:
+        return None
+    s = str(testo).replace("Z", "+00:00")
+    for tentativo in (
+        lambda: datetime.fromisoformat(s),
+        lambda: datetime.strptime(str(testo), "%Y-%m-%dT%H:%MZ").replace(tzinfo=ZoneInfo("UTC")),
+    ):
+        try:
+            dt = tentativo()
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=ZoneInfo("UTC"))
+            return dt.astimezone(TZ)
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+def _valuta_singolo(mercato, gc, go):
+    """Valuta un singolo mercato sul risultato dei 90'. Restituisce True/False/None (sconosciuto)."""
+    m = re.sub(r"\s*\(.*?\)", "", str(mercato)).strip().lower()
+    tot = gc + go
+    if m == "1":
+        return gc > go
+    if m == "x":
+        return gc == go
+    if m == "2":
+        return go > gc
+    if m == "1x":
+        return gc >= go
+    if m == "x2":
+        return go >= gc
+    if m == "12":
+        return gc != go
+    ou = re.fullmatch(r"(over|under)\s*(\d+(?:[.,]\d+)?)", m)
+    if ou:
+        soglia = float(ou.group(2).replace(",", "."))
+        return tot > soglia if ou.group(1) == "over" else tot < soglia
+    if m in ("goal", "gg", "entrambe segnano"):
+        return gc > 0 and go > 0
+    if m in ("nogoal", "no goal", "ng"):
+        return not (gc > 0 and go > 0)
+    return None
+
+
+def valuta_esito(esito, gc, go):
+    """Valuta un esito, anche combinato con '+' (es. '1X + Under 3.5'). None se non valutabile."""
+    if not esito:
+        return None
+    parti = [p for p in str(esito).split("+") if p.strip()]
+    if not parti:
+        return None
+    risultati = [_valuta_singolo(p, gc, go) for p in parti]
+    if any(r is None for r in risultati):
+        return None
+    return all(risultati)
+
+
+def esito_ticket(partite):
+    """'perso' appena una gamba è persa, 'vinto' se tutte vinte, altrimenti None."""
+    valori = [p.get("EsitoLeg") for p in partite]
+    if any(v is False for v in valori):
+        return "perso"
+    if valori and all(v is True for v in valori):
+        return "vinto"
+    return None
+
+
+def _float(valore, default=0.0):
+    try:
+        v = float(valore)
+        return v if v == v and abs(v) != float("inf") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def normalizza_partita(p):
+    if not isinstance(p, dict):
+        return None
+    match = str(p.get("Match", "")).strip()
+    casa, ospite = str(p.get("Casa", "")), str(p.get("Ospite", ""))
+    if (not casa or not ospite) and " vs " in match:
+        casa, ospite = [x.strip() for x in match.split(" vs ", 1)]
+    if not match and casa and ospite:
+        match = f"{casa} vs {ospite}"
+    quota = _float(p.get("Quota"), 0.0)
+    el = p.get("EsitoLeg")
+    return {
+        "ID": str(p.get("ID") or f"{p.get('Data', '')}_{casa}_{ospite}"),
+        "EventID": str(p["EventID"]) if p.get("EventID") else None,
+        "Lega": p.get("Lega") or None,
+        "Data": str(p.get("Data", "")),
+        "Ora": str(p.get("Ora", "")),
+        "Inizio": p.get("Inizio") or None,
+        "Competizione": str(p.get("Competizione", p.get("Campionato", "N/D"))),
+        "Casa": casa,
+        "Ospite": ospite,
+        "Match": match or "N/D",
+        "Esito": str(p.get("Esito", p.get("Consiglio", "")) or ""),
+        "Quota": quota if quota >= 1.0 else 1.0,
+        "Risultato": p.get("Risultato") or None,
+        "Finale": bool(p.get("Finale", False)),
+        "EsitoLeg": el if isinstance(el, bool) else None,
+    }
+
+
+def normalizza_ticket(t):
+    """Porta un ticket (anche nel vecchio formato) allo schema attuale. None se non valido."""
+    if not isinstance(t, dict):
+        return None
+    partite = [x for x in (normalizza_partita(p) for p in t.get("partite", [])) if x]
+    stato = t.get("stato")
+    if stato not in STATI:
+        sm = t.get("stato_manuale")
+        stato = sm if (t.get("concluso") and sm in ("vinto", "perso")) else "attesa"
+    importo = max(_float(t.get("importo_giocato"), 0.0), 0.0)
+    quota = _float(t.get("quota_totale"), 0.0)
+    if quota < 1.0:
+        quota = 1.0
+        for p in partite:
+            quota *= p["Quota"]
+    quota = round(quota, 2)
+    chiusura = t.get("chiusura") if t.get("chiusura") in ("auto", "manuale") else (
+        "manuale" if stato != "attesa" else None
+    )
+    return {
+        "id_schedina": str(t.get("id_schedina") or f"schedina_{uuid.uuid4().hex[:12]}"),
+        "data_salvataggio": str(t.get("data_salvataggio", "")),
+        "partite": partite,
+        "quota_totale": quota,
+        "importo_giocato": round(importo, 2),
+        "vincita_potenziale": round(importo * quota, 2),
+        "stato": stato,
+        "chiusura": chiusura,
+    }
+
+
+def normalizza_archivio(lista):
+    """Normalizza una lista di ticket garantendo ID univoci. Restituisce (lista, n_scartati)."""
+    out, visti, scartati = [], set(), 0
+    for t in lista if isinstance(lista, list) else []:
+        nt = normalizza_ticket(t)
+        if nt is None:
+            scartati += 1
+            continue
+        while nt["id_schedina"] in visti:
+            nt["id_schedina"] += "_" + uuid.uuid4().hex[:4]
+        visti.add(nt["id_schedina"])
+        out.append(nt)
+    return out, scartati
+
+
+def normalizza_finanza(d):
+    d = d if isinstance(d, dict) else {}
+    movimenti = []
+    for m in d.get("movimenti", []) if isinstance(d.get("movimenti"), list) else []:
+        if not isinstance(m, dict):
+            continue
+        imp = _float(m.get("importo"), 0.0)
+        if imp == 0:
+            continue
+        movimenti.append({
+            "data": str(m.get("data", "")),
+            "tipo": "Deposito (+)" if imp > 0 else "Prelievo (-)",
+            "importo": round(imp, 2),
+        })
+    return {
+        "bankroll_iniziale": round(max(_float(d.get("bankroll_iniziale"), 0.0), 0.0), 2),
+        "movimenti": movimenti,
+    }
+
+
+def calcola_bilancio(archivio, finanza):
+    vinti = [t for t in archivio if t["stato"] == "vinto"]
+    persi = [t for t in archivio if t["stato"] == "perso"]
+    attesa = [t for t in archivio if t["stato"] == "attesa"]
+    puntate_chiuse = sum(t["importo_giocato"] for t in vinti + persi)
+    ritorno = sum(t["importo_giocato"] * t["quota_totale"] for t in vinti)
+    netto = ritorno - puntate_chiuse
+    in_gioco = sum(t["importo_giocato"] for t in attesa)
+    base = finanza["bankroll_iniziale"] + sum(m["importo"] for m in finanza["movimenti"])
+    chiusi = len(vinti) + len(persi)
+    return {
+        "vinti": len(vinti),
+        "persi": len(persi),
+        "attesa": len(attesa),
+        "puntate_chiuse": round(puntate_chiuse, 2),
+        "ritorno": round(ritorno, 2),
+        "netto": round(netto, 2),
+        "in_gioco": round(in_gioco, 2),
+        "base": round(base, 2),
+        "cassa": round(base + netto - in_gioco, 2),
+        "roi": (netto / puntate_chiuse * 100) if puntate_chiuse > 0 else None,
+        "win_rate": (len(vinti) / chiusi * 100) if chiusi else None,
+        "quota_media_vinti": (sum(t["quota_totale"] for t in vinti) / len(vinti)) if vinti else None,
+    }
+
+
+def serie_cassa(archivio, finanza):
+    """Andamento della cassa sui ticket conclusi, in ordine cronologico."""
+    base = finanza["bankroll_iniziale"] + sum(m["importo"] for m in finanza["movimenti"])
+    conclusi = sorted(
+        (t for t in archivio if t["stato"] in ("vinto", "perso")),
+        key=lambda t: parse_data_ora(t["data_salvataggio"]),
+    )
+    righe, cassa = [{"Ticket": 0, "Saldo cassa (€)": round(base, 2)}], base
+    for i, t in enumerate(conclusi, start=1):
+        cassa += t["importo_giocato"] * (t["quota_totale"] - 1) if t["stato"] == "vinto" else -t["importo_giocato"]
+        righe.append({"Ticket": i, "Saldo cassa (€)": round(cassa, 2)})
+    return pd.DataFrame(righe)
+
+
+# --------------------------------------------------------------------------- #
+# Persistenza (atomica, con copia .bak, senza dati finti)
+# --------------------------------------------------------------------------- #
+def scrivi_json_atomico(path, dati):
+    """Scrive il JSON in modo atomico tenendo una copia .bak. Restituisce None o il messaggio d'errore."""
+    tmp = None
+    try:
+        cartella = os.path.dirname(path) or "."
+        fd, tmp = tempfile.mkstemp(dir=cartella, suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(dati, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(path):
+            shutil.copy2(path, path + ".bak")
+        os.replace(tmp, path)
+        return None
+    except Exception as e:  # noqa: BLE001
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        return str(e)
+
+
+def leggi_json_con_fallback(path):
+    """Restituisce (dati, avviso). Prova il file, poi il .bak. Un file corrotto viene messo da parte."""
+    esisteva, avviso = False, None
+    for candidato in (path, path + ".bak"):
+        if not os.path.exists(candidato):
+            continue
+        esisteva = True
+        try:
+            with open(candidato, "r", encoding="utf-8") as f:
+                dati = json.load(f)
+            if candidato != path:
+                avviso = f"{os.path.basename(path)} era illeggibile: ripristinato dalla copia .bak."
+            return dati, avviso
+        except (OSError, ValueError):
+            if candidato == path:
+                try:
+                    os.replace(path, f"{path}.corrotto-{int(time.time())}")
+                except OSError:
+                    pass
+    if esisteva:
+        return None, f"{os.path.basename(path)} era corrotto e non c'è una copia valida: file messo da parte, si riparte da zero."
+    return None, None
+
+
+# --------------------------------------------------------------------------- #
+# ESPN: scoreboard con cache per (lega, data) e richieste in parallelo
+# --------------------------------------------------------------------------- #
+def semplifica_scoreboard(data, slug, nome_default):
+    """Riduce la risposta ESPN agli eventi che servono all'app."""
+    eventi = []
+    leghe = data.get("leagues") or [{}]
+    nome_lega = (leghe[0] or {}).get("name") or nome_default
+    for ev in data.get("events", []) or []:
+        comps = ev.get("competitions") or []
+        if not comps:
+            continue
+        competitors = comps[0].get("competitors") or []
+        if len(competitors) < 2:
+            continue
+        casa = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
+        ospite = next((c for c in competitors if c.get("homeAway") == "away"), competitors[1])
+        inizio = parse_iso(ev.get("date"))
+        if inizio is None:
+            continue
+
+        def info(c):
+            team = c.get("team", {}) or {}
+            alias = {norm_nome(team.get(k)) for k in ("shortDisplayName", "displayName", "name", "location", "abbreviation")}
+            alias.discard("")
+            nome = team.get("shortDisplayName") or team.get("name") or team.get("displayName") or "N/D"
+            try:
+                score = int(c.get("score"))
+            except (TypeError, ValueError):
+                score = None
+            return nome, alias, score
+
+        n_c, a_c, s_c = info(casa)
+        n_o, a_o, s_o = info(ospite)
+        tipo = (ev.get("status") or {}).get("type") or {}
+        eventi.append({
+            "id": str(ev.get("id")),
+            "slug": slug,
+            "competizione": nome_lega,
+            "inizio": inizio.isoformat(),
+            "casa": n_c,
+            "ospite": n_o,
+            "alias_casa": sorted(a_c),
+            "alias_ospite": sorted(a_o),
+            "gc": s_c,
+            "go": s_o,
+            "stato": tipo.get("state", "pre"),
+            "completato": bool(tipo.get("completed", False)),
+        })
+    return eventi
+
+
+@st.cache_resource
+def get_store():
+    """Cache condivisa tra sessioni e thread: {(slug, ymd): (timestamp, ttl, eventi)}."""
+    return {"lock": threading.Lock(), "data": {}}
+
+
+def _scarica_scoreboard(slug, ymd, store, oggi):
+    chiave = (slug, ymd)
+    adesso = time.time()
+    with store["lock"]:
+        v = store["data"].get(chiave)
+    if v and adesso - v[0] < v[1]:
+        return v[2], None
+    nome_default = dict(LEGHE).get(slug, slug)
+    url = f"{ESPN_BASE}/{slug}/scoreboard?dates={ymd}&limit=300"
+    ultimo_errore = "errore sconosciuto"
+    for _ in range(2):
+        try:
+            r = requests.get(url, timeout=6, headers=USER_AGENT)
+            if r.status_code == 200:
+                eventi = semplifica_scoreboard(r.json(), slug, nome_default)
+            elif r.status_code == 404:
+                eventi = []
+            else:
+                ultimo_errore = f"HTTP {r.status_code}"
+                continue
+            data_ymd = datetime.strptime(ymd, "%Y%m%d").date()
+            ttl = TTL_STORICO if data_ymd < oggi - timedelta(days=2) else TTL_LIVE
+            with store["lock"]:
+                store["data"][chiave] = (time.time(), ttl, eventi)
+            return eventi, None
+        except Exception as e:  # noqa: BLE001
+            ultimo_errore = type(e).__name__
+    return None, f"{slug} {ymd}: {ultimo_errore}"
+
+
+def scarica_scoreboards(coppie, store, oggi):
+    """Scarica in parallelo tutte le coppie (slug, ymd). Restituisce ({coppia: eventi}, [errori])."""
+    coppie = list(dict.fromkeys(coppie))
+    risultati, errori = {}, []
+    if not coppie:
+        return risultati, errori
+    with ThreadPoolExecutor(max_workers=MAX_THREAD) as ex:
+        for coppia, (eventi, err) in zip(coppie, ex.map(lambda c: _scarica_scoreboard(c[0], c[1], store, oggi), coppie)):
+            if err:
+                errori.append(err)
+            else:
+                risultati[coppia] = eventi
+    return risultati, errori
+
+
+def costruisci_palinsesto(dati, giorno):
+    """Eventi del giorno (data di Roma), senza duplicati, ordinati per orario."""
+    visti, out = set(), []
+    for eventi in dati.values():
+        for ev in eventi:
+            inizio = datetime.fromisoformat(ev["inizio"])
+            if inizio.date() != giorno:
+                continue
+            chiave = (ev["id"], ev["slug"])
+            chiave2 = (inizio.date(), norm_nome(ev["casa"]), norm_nome(ev["ospite"]))
+            if chiave in visti or chiave2 in visti:
+                continue
+            visti.update([chiave, chiave2])
+            out.append(ev)
+    return sorted(out, key=lambda e: (e["inizio"], e["competizione"], e["casa"]))
+
+
+def trova_evento(partita, dati):
+    """Cerca nei dati scaricati l'evento che corrisponde alla gamba (per ID evento o per nomi)."""
+    alias_c, alias_o = norm_nome(partita.get("Casa")), norm_nome(partita.get("Ospite"))
+    for eventi in dati.values():
+        for ev in eventi:
+            if partita.get("EventID") and ev["id"] == partita["EventID"] and ev["slug"] == partita.get("Lega"):
+                return ev
+    if not (alias_c and alias_o):
+        return None
+    for eventi in dati.values():
+        for ev in eventi:
+            if alias_c in ev["alias_casa"] and alias_o in ev["alias_ospite"]:
+                return ev
+    return None
+
+
+def controlla_risultati(archivio, store, oggi):
+    """Aggiorna i risultati delle gambe dei ticket in attesa e chiude quelli decisi.
+
+    Modifica `archivio` sul posto. Restituisce un dict con i conteggi e gli errori di rete.
+    """
+    richieste = []
+    for t in archivio:
+        if t["stato"] != "attesa":
+            continue
+        for p in t["partite"]:
+            d = parse_data(p["Data"])
+            if p["Finale"] or d is None or d > oggi:
+                continue
+            slugs = [p["Lega"]] if p.get("Lega") else [s for s, _ in LEGHE]
+            for delta in (-1, 0, 1):
+                ymd = (d + timedelta(days=delta)).strftime("%Y%m%d")
+                richieste += [(s, ymd) for s in slugs]
+    dati, errori = scarica_scoreboards(richieste, store, oggi)
+
+    gambe_aggiornate = ticket_chiusi = 0
+    for t in archivio:
+        if t["stato"] != "attesa":
+            continue
+        for p in t["partite"]:
+            if p["Finale"]:
+                continue
+            d = parse_data(p["Data"])
+            if d is None or d > oggi:
+                continue
+            slugs = {p["Lega"]} if p.get("Lega") else {s for s, _ in LEGHE}
+            giorni = {(d + timedelta(days=x)).strftime("%Y%m%d") for x in (-1, 0, 1)}
+            rilevanti = {k: v for k, v in dati.items() if k[0] in slugs and k[1] in giorni}
+            ev = trova_evento(p, rilevanti)
+            if ev and ev["stato"] == "post" and ev["completato"] and ev["gc"] is not None and ev["go"] is not None:
+                p["Risultato"] = f"{ev['gc']} - {ev['go']}"
+                p["Finale"] = True
+                p["EsitoLeg"] = valuta_esito(p["Esito"], ev["gc"], ev["go"])
+                gambe_aggiornate += 1
+        decisione = esito_ticket(t["partite"])
+        if decisione:
+            t["stato"], t["chiusura"] = decisione, "auto"
+            ticket_chiusi += 1
+    return {"gambe": gambe_aggiornate, "chiusi": ticket_chiusi, "errori": errori}
+
+
+# --------------------------------------------------------------------------- #
+# PDF
+# --------------------------------------------------------------------------- #
+def pdf_testo(txt):
+    sostituzioni = {"—": "-", "–": "-", "€": "EUR", "✅": "", "❌": "", "⏳": "", "’": "'", "“": '"', "”": '"'}
+    t = str(txt)
+    for a, b in sostituzioni.items():
+        t = t.replace(a, b)
+    return t.encode("latin-1", "ignore").decode("latin-1").strip()
+
+
+def stato_gamba_testo(p, stato_ticket):
+    if p.get("EsitoLeg") is True:
+        return "Vinta"
+    if p.get("EsitoLeg") is False:
+        return "Persa"
+    return "Vinta" if stato_ticket == "vinto" else ("-" if stato_ticket == "perso" else "In attesa")
+
+
+def genera_pdf(tickets, titolo):
+    from fpdf import FPDF  # import tardivo: serve solo quando si scarica un PDF
+
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+    pdf.set_fill_color(15, 32, 39)
+    pdf.rect(10, 10, 190, 22, "F")
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 14)
+    pdf.set_xy(15, 13)
+    pdf.cell(0, 8, pdf_testo(titolo))
+    pdf.ln(8)
+    pdf.set_x(15)
+    pdf.set_font("Helvetica", "", 9)
+    pdf.cell(0, 6, pdf_testo(f"Generato il {datetime.now(TZ):%d/%m/%Y %H:%M} - Ticket: {len(tickets)}"))
+    pdf.set_y(38)
+
+    larghezze = [24, 38, 52, 36, 14, 26]
+    intest = ["Data/Ora", "Campionato", "Match", "Esito", "Quota", "Stato"]
+    for t in tickets:
+        altezza_blocco = 12 + 6 * (len(t["partite"]) + 1) + 12
+        if pdf.will_page_break(altezza_blocco):
+            pdf.add_page()
+        pdf.set_text_color(15, 32, 39)
+        pdf.set_font("Helvetica", "B", 10)
+        stato = {"attesa": "In attesa", "vinto": "VINTA", "perso": "PERSA"}[t["stato"]]
+        pdf.cell(0, 6, pdf_testo(
+            f"{t['data_salvataggio']} - {stato} - Quota {t['quota_totale']:.2f} - "
+            f"Puntata EUR {t['importo_giocato']:.2f} - Vincita EUR {t['vincita_potenziale']:.2f}"
+        ), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_fill_color(233, 236, 239)
+        pdf.set_font("Helvetica", "B", 8)
+        for w, h in zip(larghezze, intest):
+            pdf.cell(w, 6, h, border=1, fill=True, align="C")
+        pdf.ln()
+        pdf.set_font("Helvetica", "", 7.5)
+        for p in t["partite"]:
+            celle = [
+                (pdf_testo(f"{p['Data']} {p['Ora']}")[:16], "C"),
+                (pdf_testo(p["Competizione"])[:24], "L"),
+                (pdf_testo(p["Match"])[:34], "L"),
+                (pdf_testo(p["Esito"])[:24], "L"),
+                (f"{p['Quota']:.2f}", "C"),
+                (pdf_testo(stato_gamba_testo(p, t["stato"])), "C"),
+            ]
+            for w, (testo, al) in zip(larghezze, celle):
+                pdf.cell(w, 6, testo, border=1, align=al)
+            pdf.ln()
+        pdf.ln(6)
+    return bytes(pdf.output())
+
+
+@st.cache_data(show_spinner=False)
+def pdf_cache(tickets_json, titolo):
+    return genera_pdf(json.loads(tickets_json), titolo)
+
+
+def tickets_in_csv(archivio):
+    righe = []
+    for t in archivio:
+        for p in t["partite"]:
+            righe.append({
+                "id_schedina": t["id_schedina"], "data_salvataggio": t["data_salvataggio"], "stato": t["stato"],
+                "quota_totale": t["quota_totale"], "importo": t["importo_giocato"],
+                "data": p["Data"], "ora": p["Ora"], "competizione": p["Competizione"], "match": p["Match"],
+                "esito": p["Esito"], "quota": p["Quota"], "risultato": p["Risultato"] or "",
+            })
+    return pd.DataFrame(righe).to_csv(index=False).encode("utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# Stato dell'app e callback
+# --------------------------------------------------------------------------- #
+def flash(messaggio, icona="✅"):
+    st.session_state.setdefault("flash", []).append((messaggio, icona))
+
+
+def mostra_flash():
+    for messaggio, icona in st.session_state.pop("flash", []):
+        st.toast(messaggio, icon=icona)
+
+
+def inizializza_stato(oggi):
+    ss = st.session_state
+    if "archivio" not in ss:
+        dati, avviso = leggi_json_con_fallback(ARCHIVIO_FILE)
+        ss.archivio, scartati = normalizza_archivio(dati if isinstance(dati, list) else [])
+        if avviso:
+            flash(avviso, "⚠️")
+        if scartati:
+            flash(f"{scartati} ticket non validi ignorati.", "⚠️")
+    if "finanza" not in ss:
+        dati, avviso = leggi_json_con_fallback(FINANZA_FILE)
+        ss.finanza = normalizza_finanza(dati)
+        if avviso:
+            flash(avviso, "⚠️")
+    ss.setdefault("carrello", {})
+    ss.setdefault("pal_key", 0)
+    ss.setdefault("restore_key", 0)
+    ss.setdefault("mostra_tutti_conclusi", False)
+    ss.setdefault("data_corrente", oggi)
+    minimo, massimo = oggi - timedelta(days=60), oggi + timedelta(days=60)
+    ss.data_corrente = min(max(ss.data_corrente, minimo), massimo)
+
+
+def persisti_archivio():
+    err = scrivi_json_atomico(ARCHIVIO_FILE, st.session_state.archivio)
+    if err:
+        flash(f"Salvataggio archivio non riuscito: {err}", "⚠️")
+
+
+def persisti_finanza():
+    err = scrivi_json_atomico(FINANZA_FILE, st.session_state.finanza)
+    if err:
+        flash(f"Salvataggio cassa non riuscito: {err}", "⚠️")
+
+
+def sposta_giorno(delta, minimo, massimo):
+    d = st.session_state.data_corrente + timedelta(days=delta)
+    st.session_state.data_corrente = min(max(d, minimo), massimo)
+
+
+def vai_a_oggi(oggi):
+    st.session_state.data_corrente = oggi
+
+
+def _pulisci_widget_gamba(match_id):
+    for prefisso in ("esito_", "quota_"):
+        st.session_state.pop(f"{prefisso}{match_id}", None)
+
+
+def rimuovi_dal_carrello(match_id):
+    st.session_state.carrello.pop(match_id, None)
+    _pulisci_widget_gamba(match_id)
+
+
+def svuota_carrello():
+    for mid in list(st.session_state.carrello):
+        _pulisci_widget_gamba(mid)
+    st.session_state.carrello = {}
+
+
+def gamba_da_evento(ev):
+    inizio = datetime.fromisoformat(ev["inizio"])
+    return {
+        "ID": f"{ev['slug']}:{ev['id']}", "EventID": ev["id"], "Lega": ev["slug"],
+        "Data": inizio.strftime("%d/%m/%Y"), "Ora": inizio.strftime("%H:%M"), "Inizio": ev["inizio"],
+        "Competizione": ev["competizione"], "Casa": ev["casa"], "Ospite": ev["ospite"],
+        "Match": f"{ev['casa']} vs {ev['ospite']}", "Esito": None, "Quota": None,
+        "Risultato": None, "Finale": False, "EsitoLeg": None,
+    }
+
+
+def salva_schedina():
+    ss = st.session_state
+    gambe = list(ss.carrello.values())
+    if not gambe or any(not g.get("Esito") or not g.get("Quota") for g in gambe):
+        flash("Completa esito e quota di tutte le partite.", "⚠️")
+        return
+    quota = 1.0
+    for g in gambe:
+        quota *= float(g["Quota"])
+    quota = round(quota, 2)
+    stake = round(float(ss.get("puntata", 10.0)), 2)
+    adesso = datetime.now(TZ)
+    nuovo = normalizza_ticket({
+        "id_schedina": f"schedina_{adesso:%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:4]}",
+        "data_salvataggio": adesso.strftime("%d/%m/%Y %H:%M"),
+        "partite": sorted(gambe, key=chiave_ordine),
+        "quota_totale": quota, "importo_giocato": stake, "stato": "attesa",
+    })
+    ss.archivio = [nuovo] + ss.archivio
+    persisti_archivio()
+    svuota_carrello()
+    flash("Schedina salvata in archivio.")
+
+
+def _trova_ticket(tid):
+    return next((t for t in st.session_state.archivio if t["id_schedina"] == tid), None)
+
+
+def imposta_stato(tid, stato):
+    t = _trova_ticket(tid)
+    if t:
+        t["stato"] = stato
+        t["chiusura"] = "manuale" if stato != "attesa" else None
+        persisti_archivio()
+
+
+def elimina_ticket(tid):
+    st.session_state.archivio = [t for t in st.session_state.archivio if t["id_schedina"] != tid]
+    persisti_archivio()
+    flash("Ticket eliminato.", "🗑️")
+
+
+def aggiorna_bankroll():
+    st.session_state.finanza["bankroll_iniziale"] = round(float(st.session_state.bankroll_in), 2)
+    persisti_finanza()
+
+
+def registra_movimento():
+    ss = st.session_state
+    importo = round(float(ss.mov_importo), 2)
+    if ss.mov_tipo.startswith("Prelievo"):
+        importo = -importo
+    ss.finanza["movimenti"].append({
+        "data": datetime.now(TZ).strftime("%d/%m/%Y %H:%M"), "tipo": ss.mov_tipo, "importo": importo,
+    })
+    persisti_finanza()
+    flash("Movimento registrato.")
+
+
+def rimuovi_movimento(i):
+    mov = st.session_state.finanza["movimenti"]
+    if 0 <= i < len(mov):
+        mov.pop(i)
+        persisti_finanza()
+
+
+def applica_ripristino(archivio, finanza):
+    ss = st.session_state
+    ss.archivio, ss.finanza = archivio, finanza
+    ss.pop("bankroll_in", None)
+    persisti_archivio()
+    persisti_finanza()
+    ss.restore_key += 1
+    flash("Dati ripristinati dal backup.")
+
+
+def aggiungi_evento_manuale():
+    ss = st.session_state
+    casa, ospite = ss.man_casa.strip(), ss.man_ospite.strip()
+    if not casa or not ospite:
+        flash("Inserisci squadra di casa e ospite.", "⚠️")
+        return
+    d, ora = ss.man_data, ss.man_ora
+    mid = f"manuale:{uuid.uuid4().hex[:8]}"
+    ss.carrello[mid] = {
+        "ID": mid, "EventID": None, "Lega": None, "Data": d.strftime("%d/%m/%Y"), "Ora": ora.strftime("%H:%M"),
+        "Inizio": None, "Competizione": ss.man_comp.strip() or "Evento manuale", "Casa": casa, "Ospite": ospite,
+        "Match": f"{casa} vs {ospite}", "Esito": None, "Quota": None,
+        "Risultato": None, "Finale": False, "EsitoLeg": None,
+    }
+    ss.man_casa = ss.man_ospite = ""
+
+
+# --------------------------------------------------------------------------- #
+# Interfaccia
+# --------------------------------------------------------------------------- #
+def stato_evento_testo(ev):
+    if ev["stato"] == "post" and ev["gc"] is not None:
+        return f"Finale {ev['gc']}-{ev['go']}"
+    if ev["stato"] == "in" and ev["gc"] is not None:
+        return f"LIVE {ev['gc']}-{ev['go']}"
+    return "In programma"
+
+
+def ui_sidebar(oggi):
+    ss = st.session_state
+    minimo, massimo = oggi - timedelta(days=60), oggi + timedelta(days=60)
+    st.sidebar.markdown("### 🎛️ Filtri")
+    c1, c2, c3 = st.sidebar.columns([0.2, 0.6, 0.2])
+    c1.button("◀", key="btn_ieri", on_click=sposta_giorno, args=(-1, minimo, massimo))
+    c3.button("▶", key="btn_domani", on_click=sposta_giorno, args=(1, minimo, massimo))
+    c2.date_input("Giorno", key="data_corrente", min_value=minimo, max_value=massimo, label_visibility="collapsed")
+    st.sidebar.button("📍 Oggi", on_click=vai_a_oggi, args=(oggi,))
+    st.sidebar.markdown("---")
+    st.sidebar.caption("Le quote non sono incluse: le inserisci tu nel carrello. Risultati: ESPN (periodo regolamentare).")
+    st.sidebar.markdown(f"🛒 **Nel carrello:** {len(ss.carrello)}")
+    return ss.data_corrente
+
+
+def ui_palinsesto(giorno, oggi):
+    ss = st.session_state
+    store = get_store()
+    giorni = [(giorno + timedelta(days=d)).strftime("%Y%m%d") for d in (-1, 0, 1)]
+    coppie = [(slug, g) for slug, _ in LEGHE for g in giorni]
+    with st.spinner(f"Carico le partite del {giorno:%d/%m/%Y}..."):
+        dati, errori = scarica_scoreboards(coppie, store, oggi)
+    eventi = costruisci_palinsesto(dati, giorno)
+
+    if len(errori) == len(coppie):
+        st.error("Impossibile contattare ESPN (nessuna risposta). Controlla la connessione e riprova.")
+    elif errori:
+        st.warning(f"{len(errori)} richieste su {len(coppie)} non sono andate a buon fine: l'elenco potrebbe essere incompleto.")
+
+    col_a, col_b, col_c = st.columns([0.35, 0.35, 0.3])
+    competizioni = ["Tutti i campionati"] + sorted({e["competizione"] for e in eventi})
+    scelta = col_a.selectbox("🏆 Campionato", competizioni)
+    cerca = col_b.text_input("🔎 Cerca squadra", placeholder="es. Juventus")
+    solo_futuri = col_c.toggle("Solo non iniziate", value=False)
+    if col_c.button("🔄 Aggiorna dati"):
+        get_store()["data"].clear()
+        st.rerun()
+
+    filtrati = [
+        e for e in eventi
+        if (scelta == "Tutti i campionati" or e["competizione"] == scelta)
+        and (not cerca or norm_nome(cerca) in norm_nome(e["casa"]) + norm_nome(e["ospite"]))
+        and (not solo_futuri or e["stato"] == "pre")
+    ]
+    if not filtrati:
+        st.info(f"Nessuna partita trovata per il {giorno:%d/%m/%Y} con i filtri scelti.")
+        return
+
+    in_carrello = set(ss.carrello)
+    righe = [{
+        "Ora": datetime.fromisoformat(e["inizio"]).strftime("%H:%M"),
+        "Campionato": e["competizione"],
+        "Partita": f"{e['casa']} vs {e['ospite']}",
+        "Stato": stato_evento_testo(e),
+        "In carrello": "✔" if f"{e['slug']}:{e['id']}" in in_carrello else "",
+    } for e in filtrati]
+    st.caption(f"{len(filtrati)} partite. Seleziona le righe e premi «Aggiungi al carrello».")
+    evento = st.dataframe(
+        pd.DataFrame(righe), hide_index=True, on_select="rerun",
+        selection_mode="multi-row", key=f"pal_{ss.pal_key}",
+    )
+    selezionate = evento.selection.rows if evento is not None else []
+    if st.button(f"➕ Aggiungi al carrello ({len(selezionate)})", disabled=not selezionate):
+        for i in selezionate:
+            g = gamba_da_evento(filtrati[i])
+            ss.carrello.setdefault(g["ID"], g)
+        ss.pal_key += 1
+        st.rerun()
+
+
+def ui_carrello():
+    ss = st.session_state
+    st.subheader("🛒 Schedina corrente")
+    with st.expander("➕ Aggiungi un evento manuale (non presente nel palinsesto)"):
+        with st.form("form_manuale", clear_on_submit=False):
+            m1, m2 = st.columns(2)
+            m1.text_input("Squadra di casa", key="man_casa")
+            m2.text_input("Squadra ospite", key="man_ospite")
+            m3, m4, m5 = st.columns(3)
+            m3.date_input("Data", key="man_data", value=datetime.now(TZ).date())
+            m4.time_input("Ora", key="man_ora", value=datetime.strptime("20:45", "%H:%M").time())
+            m5.text_input("Competizione", key="man_comp", placeholder="es. Serie A")
+            st.form_submit_button("Aggiungi al carrello", on_click=aggiungi_evento_manuale)
+
+    if not ss.carrello:
+        st.info("Il carrello è vuoto. Seleziona le partite dal tab «Palinsesto».")
+        return
+
+    adesso = datetime.now(TZ)
+    quota_totale, completo = 1.0, True
+    h1, h2, h3, h4, h5 = st.columns([0.2, 0.32, 0.22, 0.16, 0.1])
+    h1.caption("Data / campionato"); h2.caption("Partita"); h3.caption("Esito"); h4.caption("Quota"); h5.caption("")
+    for mid, g in sorted(ss.carrello.items(), key=lambda kv: chiave_ordine(kv[1])):
+        c1, c2, c3, c4, c5 = st.columns([0.2, 0.32, 0.22, 0.16, 0.1])
+        iniziata = g.get("Inizio") and datetime.fromisoformat(g["Inizio"]) <= adesso
+        c1.write(f"{g['Data']} {g['Ora']}  \n{g['Competizione']}")
+        c2.write(f"**{g['Match']}**" + ("  \n⚠️ già iniziata" if iniziata else ""))
+        indice = MERCATI.index(g["Esito"]) if g.get("Esito") in MERCATI else None
+        g["Esito"] = c3.selectbox("Esito", MERCATI, index=indice, key=f"esito_{mid}",
+                                  placeholder="Scegli…", label_visibility="collapsed")
+        g["Quota"] = c4.number_input("Quota", min_value=1.01, max_value=1000.0, value=g.get("Quota"),
+                                     step=0.05, format="%.2f", key=f"quota_{mid}",
+                                     placeholder="es. 1.85", label_visibility="collapsed")
+        c5.button("❌", key=f"del_{mid}", help="Rimuovi", on_click=rimuovi_dal_carrello, args=(mid,))
+        if not g["Esito"] or not g["Quota"]:
+            completo = False
+        else:
+            quota_totale *= float(g["Quota"])
+
+    st.markdown("---")
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Eventi", len(ss.carrello))
+    k2.metric("Quota totale", f"{quota_totale:.2f}" if completo else "—")
+    stake = k3.number_input("Puntata (€)", min_value=0.5, max_value=10000.0, value=10.0, step=1.0, key="puntata")
+    if completo:
+        st.info(f"🏆 Vincita potenziale: € {round(stake * round(quota_totale, 2), 2):.2f}")
+        cassa = calcola_bilancio(ss.archivio, ss.finanza)["cassa"]
+        if stake > cassa:
+            st.warning(f"La puntata supera la cassa disponibile (€ {cassa:.2f}).")
+    else:
+        st.caption("Scegli esito e quota per ogni partita per poter salvare la schedina.")
+    b1, b2 = st.columns(2)
+    b1.button("💾 Salva schedina in archivio", disabled=not completo, on_click=salva_schedina)
+    b2.button("🗑️ Svuota carrello", on_click=svuota_carrello)
+
+
+def ui_ticket(t, prefisso):
+    ss_icona = ICONE_STATO[t["stato"]]
+    p0 = t["partite"][0] if t["partite"] else None
+    resto = f" (+{len(t['partite']) - 1})" if len(t["partite"]) > 1 else ""
+    titolo = (f"{ss_icona} {p0['Data'] if p0 else t['data_salvataggio']} · {p0['Match'] if p0 else 'N/D'}{resto}"
+              f" · quota {t['quota_totale']:.2f} · € {t['importo_giocato']:.2f}")
+    with st.expander(titolo):
+        tid = t["id_schedina"]
+        b1, b2, b3, b4 = st.columns(4)
+        b1.button("✅ Vinta", key=f"{prefisso}_v_{tid}", on_click=imposta_stato, args=(tid, "vinto"))
+        b2.button("❌ Persa", key=f"{prefisso}_p_{tid}", on_click=imposta_stato, args=(tid, "perso"))
+        b3.button("🔄 In attesa", key=f"{prefisso}_r_{tid}", on_click=imposta_stato, args=(tid, "attesa"))
+        with b4.popover("🗑️ Elimina"):
+            st.write("Eliminare definitivamente il ticket?")
+            st.button("Conferma eliminazione", key=f"{prefisso}_d_{tid}", on_click=elimina_ticket, args=(tid,))
+        origine = {"auto": " (chiusa automaticamente dai risultati)", "manuale": " (impostata a mano)"}.get(t.get("chiusura"), "")
+        st.markdown(f"**Stato:** {ss_icona} {t['stato'].upper()}{origine} · salvata il {t['data_salvataggio']} · "
+                    f"vincita potenziale € {t['vincita_potenziale']:.2f}")
+        righe = [{
+            "Data": p["Data"], "Ora": p["Ora"], "Competizione": p["Competizione"], "Match": p["Match"],
+            "Esito": p["Esito"], "Quota": p["Quota"], "Risultato": p["Risultato"] or "—",
+            "": {True: "✅", False: "❌"}.get(p["EsitoLeg"], "⏳"),
+        } for p in t["partite"]]
+        st.dataframe(pd.DataFrame(righe), hide_index=True)
+
+
+def ui_archivio(oggi):
+    ss = st.session_state
+    st.subheader("📂 Archivio schedine")
+    attesa = [t for t in ss.archivio if t["stato"] == "attesa"]
+    conclusi = [t for t in ss.archivio if t["stato"] != "attesa"]
+
+    a1, a2, a3 = st.columns(3)
+    if a1.button("🔄 Controlla risultati", disabled=not attesa,
+                 help="Interroga ESPN per le partite concluse e chiude i ticket già decisi."):
+        with st.spinner("Controllo i risultati..."):
+            esito = controlla_risultati(ss.archivio, get_store(), oggi)
+        persisti_archivio()
+        flash(f"{esito['gambe']} partite aggiornate, {esito['chiusi']} ticket chiusi.", "🔄")
+        if esito["errori"]:
+            flash(f"{len(esito['errori'])} richieste ESPN fallite: riprova più tardi.", "⚠️")
+        st.rerun()
+    if attesa:
+        a2.download_button("📄 PDF in corso", pdf_cache(json.dumps(attesa), "SCHEDINE IN CORSO"),
+                           file_name=f"Schedine_in_corso_{datetime.now(TZ):%Y%m%d_%H%M}.pdf", mime="application/pdf")
+    if conclusi:
+        a3.download_button("📄 PDF concluse", pdf_cache(json.dumps(conclusi), "SCHEDINE CONCLUSE"),
+                           file_name=f"Schedine_concluse_{datetime.now(TZ):%Y%m%d_%H%M}.pdf", mime="application/pdf")
+    st.caption("Il controllo usa il risultato dei 90' riportato da ESPN: per supplementari/rigori verifica a mano. "
+               "Un ticket si chiude come perso appena una partita è persa.")
+
+    st.markdown("### ⏳ In attesa")
+    if attesa:
+        for t in attesa:
+            ui_ticket(t, "a")
+    else:
+        st.info("Nessuna schedina in attesa.")
+
+    st.markdown("### 📁 Concluse")
+    if conclusi:
+        visibili = conclusi if ss.mostra_tutti_conclusi else conclusi[:15]
+        for t in visibili:
+            ui_ticket(t, "c")
+        if len(conclusi) > 15:
+            st.toggle(f"Mostra tutte ({len(conclusi)})", key="mostra_tutti_conclusi")
+    else:
+        st.info("Nessuna schedina conclusa.")
+
+
+def ui_bilancio():
+    ss = st.session_state
+    st.subheader("📊 Bilancio e cassa")
+    b = calcola_bilancio(ss.archivio, ss.finanza)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Cassa disponibile", f"€ {b['cassa']:.2f}", help="Bankroll + movimenti + risultato dei ticket chiusi − puntate ancora in gioco")
+    m2.metric("Bilancio netto (chiusi)", f"€ {b['netto']:+.2f}")
+    m3.metric("In gioco", f"€ {b['in_gioco']:.2f}")
+    m4.metric("ROI", f"{b['roi']:+.1f}%" if b["roi"] is not None else "—")
+    n1, n2, n3, n4 = st.columns(4)
+    n1.metric("Vinti / persi", f"{b['vinti']} / {b['persi']}")
+    n2.metric("In attesa", b["attesa"])
+    n3.metric("% vinti", f"{b['win_rate']:.0f}%" if b["win_rate"] is not None else "—")
+    n4.metric("Ritorno effettivo", f"€ {b['ritorno']:.2f}")
+
+    st.markdown("### Andamento della cassa")
+    serie = serie_cassa(ss.archivio, ss.finanza)
+    if len(serie) > 1:
+        st.line_chart(serie, x="Ticket", y="Saldo cassa (€)")
+    else:
+        st.caption("Il grafico apparirà dopo il primo ticket concluso.")
+
+    with st.expander("💳 Bankroll e movimenti di cassa"):
+        c1, c2 = st.columns(2)
+        c1.number_input("Bankroll iniziale (€)", min_value=0.0, max_value=100000.0, step=5.0,
+                        value=float(ss.finanza["bankroll_iniziale"]), key="bankroll_in", on_change=aggiorna_bankroll)
+        with c2:
+            st.markdown("**Nuovo deposito / prelievo**")
+            with st.form("form_mov", clear_on_submit=False):
+                f1, f2 = st.columns(2)
+                f1.selectbox("Tipo", ["Deposito (+)", "Prelievo (-)"], key="mov_tipo")
+                f2.number_input("Importo (€)", min_value=0.01, max_value=100000.0, value=10.0, step=5.0, key="mov_importo")
+                st.form_submit_button("Registra", on_click=registra_movimento)
+        for i, mov in enumerate(ss.finanza["movimenti"]):
+            r1, r2, r3 = st.columns([0.4, 0.4, 0.2])
+            r1.write(f"📅 {mov['data']}")
+            r2.write(f"{mov['tipo']}: **€ {abs(mov['importo']):.2f}**")
+            r3.button("🗑️", key=f"del_mov_{i}", on_click=rimuovi_movimento, args=(i,))
+
+    with st.expander("💾 Backup, ripristino ed esportazione"):
+        st.caption("Su servizi cloud il disco può essere azzerato ai riavvii: scarica un backup ogni tanto.")
+        backup = {"archivio_scommesse": ss.archivio, "dati_finanza": ss.finanza}
+        d1, d2 = st.columns(2)
+        d1.download_button("⬇️ Backup completo (.json)", json.dumps(backup, ensure_ascii=False, indent=2),
+                           file_name=f"Backup_Registro_{datetime.now(TZ):%Y%m%d_%H%M}.json", mime="application/json")
+        if ss.archivio:
+            d2.download_button("⬇️ Esporta tabella (.csv)", tickets_in_csv(ss.archivio),
+                               file_name=f"Schedine_{datetime.now(TZ):%Y%m%d}.csv", mime="text/csv")
+        st.markdown("**Ripristina da backup**")
+        up = st.file_uploader("File di backup (.json)", type=["json"], key=f"restore_{ss.restore_key}")
+        if up is not None:
+            try:
+                contenuto = json.loads(up.getvalue().decode("utf-8"))
+                archivio, scartati = normalizza_archivio(contenuto["archivio_scommesse"])
+                finanza = normalizza_finanza(contenuto["dati_finanza"])
+            except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+                st.error("File non valido: servono le chiavi «archivio_scommesse» e «dati_finanza».")
+            else:
+                st.info(f"Il backup contiene {len(archivio)} ticket e {len(finanza['movimenti'])} movimenti"
+                        + (f" ({scartati} voci non valide ignorate)." if scartati else "."))
+                ok = st.checkbox("Confermo: sostituisci tutti i dati attuali con quelli del backup")
+                st.button("♻️ Ripristina", disabled=not ok, on_click=applica_ripristino, args=(archivio, finanza))
+
+
+def main():
+    st.set_page_config(page_title="Registro Schedine", page_icon="⚽", layout="wide")
+    oggi = datetime.now(TZ).date()
+    inizializza_stato(oggi)
+    mostra_flash()
+    st.title("⚽ Registro Schedine")
+    st.caption("Registro personale: tu scegli esiti e quote, l'app tiene i conti e verifica i risultati reali. "
+               "Nessun pronostico automatico.")
+    giorno = ui_sidebar(oggi)
+    n_cart = len(st.session_state.carrello)
+    n_attesa = sum(1 for t in st.session_state.archivio if t["stato"] == "attesa")
+    t1, t2, t3, t4 = st.tabs(["⚽ Palinsesto", f"🛒 Carrello ({n_cart})", f"📂 Archivio ({n_attesa} in attesa)", "📊 Bilancio"])
+    with t1:
+        ui_palinsesto(giorno, oggi)
+    with t2:
+        ui_carrello()
+    with t3:
+        ui_archivio(oggi)
+    with t4:
+        ui_bilancio()
+
+
+if __name__ == "__main__":
+    main()

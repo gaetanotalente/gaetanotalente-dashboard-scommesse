@@ -1,0 +1,10 @@
+{
+    "bankroll_iniziale": 35.8,
+    "movimenti": [
+        {
+            "data": "20/11/2026 15:51",
+            "tipo": "Deposito (+)",
+            "importo": 15.0
+        }
+    ]
+}
